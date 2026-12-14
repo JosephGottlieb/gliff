@@ -10,9 +10,13 @@ use crate::{CHANNELS, FRAME_SAMPLES};
 pub const MIN_TARGET_FRAMES: usize = (FRAME_SAMPLES as usize) * 2;
 /// Maximum adaptive target depth on jittery links: 40 ms (4 x 10 ms frames).
 pub const MAX_TARGET_FRAMES: usize = (FRAME_SAMPLES as usize) * 4;
-/// Hard lag ceiling: 80 ms (8 x 10 ms frames). Bursts past this trim back to
-/// the active target with a short crossfade so lag never accumulates.
+/// Default lag ceiling: 80 ms (8 x 10 ms frames). Bursts past the active
+/// ceiling trim back to the active target with a short crossfade so lag never
+/// accumulates. Scales up automatically if PipeWire forces a larger quantum.
 pub const MAX_FRAMES: usize = (FRAME_SAMPLES as usize) * 8;
+/// Cap on how large a PipeWire pull request can grow the buffer ceiling (170 ms
+/// quantum) so an aberrant request cannot allocate unbounded memory.
+const MAX_PULL_FRAMES: usize = 8192;
 /// 5 ms fade ramp (240 frames at 48 kHz) to prevent clicks on start/underrun/trim.
 const FADE_FRAMES: usize = 240;
 /// Maximum consecutive missing packets to conceal with Opus PLC (30 ms).
@@ -48,6 +52,9 @@ pub struct JitterBuffer {
     /// Interleaved stereo `f32` samples (`CHANNELS` floats per frame).
     samples: VecDeque<f32>,
     state: State,
+    /// Largest playback pull block seen from PipeWire (at least one Opus frame),
+    /// so forced large graph quanta (e.g. 4096 samples) never starve or trim.
+    pull_frames: usize,
     target_frames: usize,
     clean_frames: usize,
     fade_in_pos: usize,
@@ -68,6 +75,7 @@ impl JitterBuffer {
         Self {
             samples: VecDeque::with_capacity(MAX_FRAMES * CHANNELS as usize),
             state: State::Idle,
+            pull_frames: FRAME_SAMPLES as usize,
             target_frames: MIN_TARGET_FRAMES,
             clean_frames: 0,
             fade_in_pos: 0,
@@ -76,6 +84,18 @@ impl JitterBuffer {
             current_rate: 1.0,
             last_seq: None,
         }
+    }
+
+    fn min_target_frames(&self) -> usize {
+        MIN_TARGET_FRAMES.max(self.pull_frames + FRAME_SAMPLES as usize)
+    }
+
+    fn max_target_frames(&self) -> usize {
+        MAX_TARGET_FRAMES.max(self.min_target_frames() + (FRAME_SAMPLES as usize) * 2)
+    }
+
+    pub fn max_frames(&self) -> usize {
+        MAX_FRAMES.max(self.max_target_frames() + self.pull_frames + (FRAME_SAMPLES as usize) * 2)
     }
 
     pub fn buffered_frames(&self) -> usize {
@@ -110,7 +130,7 @@ impl JitterBuffer {
         self.idle_frames = 0;
         self.samples.extend(pcm.iter().copied());
 
-        if self.buffered_frames() > MAX_FRAMES {
+        if self.buffered_frames() > self.max_frames() {
             self.trim_to_target();
         }
 
@@ -137,7 +157,7 @@ impl JitterBuffer {
     pub fn push_plc(&mut self, pcm: &[f32]) {
         if self.state == State::Playing || self.state == State::Prebuffering {
             self.samples.extend(pcm.iter().copied());
-            if self.buffered_frames() > MAX_FRAMES {
+            if self.buffered_frames() > self.max_frames() {
                 self.trim_to_target();
             }
         }
@@ -156,11 +176,11 @@ impl JitterBuffer {
     pub fn clear(&mut self) {
         self.samples.clear();
         self.state = State::Idle;
-        self.target_frames = MIN_TARGET_FRAMES;
+        self.target_frames = self.min_target_frames();
         self.clean_frames = 0;
         self.fade_in_pos = 0;
         self.idle_frames = 0;
-        self.fill_ewma = MIN_TARGET_FRAMES as f32;
+        self.fill_ewma = self.target_frames as f32;
         self.last_seq = None;
     }
 
@@ -169,6 +189,16 @@ impl JitterBuffer {
         let ch = CHANNELS as usize;
         let n_frames = out.len() / ch;
         out.fill(0.0);
+
+        let observed = n_frames.min(MAX_PULL_FRAMES);
+        if observed > self.pull_frames {
+            self.pull_frames = observed;
+            let floor = self.min_target_frames();
+            if self.target_frames < floor {
+                self.target_frames = floor;
+                self.fill_ewma = floor as f32;
+            }
+        }
 
         match self.state {
             State::Idle => {
@@ -245,10 +275,11 @@ impl JitterBuffer {
                     rate: self.reset_rate(),
                 };
             }
-            // Underrun while active: adapt target up by 10 ms (capped at 40 ms)
-            // so jittery links stabilize without staying permanently high.
+            // Underrun while active: adapt target up by 10 ms (capped at
+            // `max_target_frames`) so jittery links stabilize without staying
+            // permanently high.
             self.target_frames =
-                (self.target_frames + FRAME_SAMPLES as usize).min(MAX_TARGET_FRAMES);
+                (self.target_frames + FRAME_SAMPLES as usize).min(self.max_target_frames());
             self.clean_frames = 0;
             self.state = State::Prebuffering;
             self.fade_in_pos = 0;
@@ -267,14 +298,15 @@ impl JitterBuffer {
             };
         }
 
-        // Relax adaptive target back toward MIN_TARGET_FRAMES once playback stays clean.
-        if self.target_frames > MIN_TARGET_FRAMES {
+        // Relax adaptive target back toward `min_target_frames` once playback stays clean.
+        let min_target = self.min_target_frames();
+        if self.target_frames > min_target {
             self.clean_frames += n_frames;
             if self.clean_frames >= RELAX_CLEAN_FRAMES {
                 self.target_frames = self
                     .target_frames
                     .saturating_sub(FRAME_SAMPLES as usize)
-                    .max(MIN_TARGET_FRAMES);
+                    .max(min_target);
                 self.clean_frames = 0;
             }
         }
@@ -452,5 +484,26 @@ mod tests {
             }
         }
         assert!(saw_speedup);
+    }
+
+    #[test]
+    fn large_pipewire_quantum_expands_ceiling_without_gaps() {
+        let mut jb = JitterBuffer::new();
+        let mut big = vec![0.0f32; 4096 * CHANNELS as usize];
+
+        // First packet activates, first pull reveals PipeWire's 4096-sample quantum.
+        jb.push_pcm(1, &frame(0.5));
+        jb.pull(&mut big);
+        assert!(jb.target_frames() >= 4096);
+        assert!(jb.max_frames() > 4096 * 2);
+
+        // Fill enough 10 ms frames to satisfy a full 4096-sample pull cleanly.
+        for seq in 2..=11u32 {
+            jb.push_pcm(seq, &frame(0.5));
+        }
+        assert!(jb.buffered_frames() >= 4096);
+        jb.pull(&mut big);
+        // After the 5 ms fade-in, the rest of the 4096-sample block is full signal (no silence gap).
+        assert!((big[big.len() - 1] - 0.5).abs() < 1e-6);
     }
 }

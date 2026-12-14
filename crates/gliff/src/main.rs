@@ -1183,6 +1183,19 @@ fn sync_audio_sessions(
     }
 }
 
+/// Whether the header mute/unmute button should be visible. Kept visible while
+/// muted on any audio-capable connected tab (even before `audio_ready`, such as
+/// after reconnecting while muted) so the user can always unmute.
+fn show_mute_button(
+    no_audio: bool,
+    connected: bool,
+    audio_capable: bool,
+    audio_ready: bool,
+    muted: bool,
+) -> bool {
+    !no_audio && connected && (audio_ready || (muted && audio_capable))
+}
+
 fn sync_audio(ui: &App) {
     let muted = ui.mute_btn.is_active();
     ui.mute_btn.set_icon_name(if muted {
@@ -1193,10 +1206,15 @@ fn sync_audio(ui: &App) {
     ui.mute_btn
         .set_tooltip_text(Some(if muted { "Unmute audio" } else { "Mute audio" }));
     let shown = active(ui);
-    let show_btn = !ui.cli.no_audio
-        && shown
-            .as_ref()
-            .is_some_and(|s| s.connected.get() && s.audio_ready.get());
+    let show_btn = shown.as_ref().is_some_and(|s| {
+        show_mute_button(
+            ui.cli.no_audio,
+            s.connected.get(),
+            s.audio.get(),
+            s.audio_ready.get(),
+            muted,
+        )
+    });
     ui.mute_btn.set_visible(show_btn);
     sync_audio_sessions(
         &ui.sessions.borrow(),
@@ -2958,5 +2976,20 @@ mod audio_routing_tests {
         let (a, mut rxa) = audio_session("a");
         sync_audio_sessions(std::slice::from_ref(&a), Some(&a), false, true);
         assert!(drain_audio(&mut rxa).is_empty());
+    }
+
+    #[test]
+    fn mute_button_stays_visible_after_reconnect_while_muted() {
+        // Reconnected while muted: audio_ready is false until unmuted, so the
+        // button must remain visible on an audio-capable connection.
+        assert!(show_mute_button(false, true, true, false, true));
+        // Unmuted before audio_ready (e.g. localhost loopback guard): hidden.
+        assert!(!show_mute_button(false, true, true, false, false));
+        // Once playback is ready: visible.
+        assert!(show_mute_button(false, true, true, true, false));
+        // Disconnected or --no-audio or peer without audio: hidden.
+        assert!(!show_mute_button(false, false, true, true, true));
+        assert!(!show_mute_button(true, true, true, true, true));
+        assert!(!show_mute_button(false, true, false, false, true));
     }
 }

@@ -342,10 +342,46 @@ enum PlayCmd {
     Stop,
 }
 
+struct LockedPlayback {
+    jitter: JitterBuffer,
+    generation: u64,
+}
+
+impl LockedPlayback {
+    fn clear(&mut self) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        self.jitter.clear();
+        self.generation
+    }
+
+    fn push_pcm_if_current(&mut self, gen: u64, seq: u32, pcm: &[f32]) -> Option<bool> {
+        if self.generation != gen {
+            return None;
+        }
+        Some(self.jitter.push_pcm(seq, pcm))
+    }
+
+    fn push_plc_if_current(&mut self, gen: u64, pcm: &[f32]) -> bool {
+        if self.generation != gen {
+            return false;
+        }
+        self.jitter.push_plc(pcm);
+        true
+    }
+
+    fn push_silence_if_current(&mut self, gen: u64, seq: u32) -> bool {
+        if self.generation != gen {
+            return false;
+        }
+        self.jitter.push_silence(seq);
+        true
+    }
+}
+
 struct SharedPlayback {
-    jitter: Mutex<JitterBuffer>,
-    /// Bumped on every `clear()` so packets queued before a mute or tab switch
-    /// are discarded even if the decode channel was full.
+    state: Mutex<LockedPlayback>,
+    /// Lock-free mirror of `state.generation` (always updated under `state`
+    /// lock) so `Playback::push` can stamp packets without locking.
     generation: AtomicU64,
     /// Set by the RT callback or `clear()` when the stream should pause;
     /// applied by the decode thread (never from RT).
@@ -354,11 +390,30 @@ struct SharedPlayback {
     want_rate: AtomicU32,
 }
 
-struct PlayHandle(*mut GliffPwPlayback);
+/// Owns the PipeWire playback stream handle and the `Arc::into_raw` reference
+/// handed to its C callback. Dropping it stops the PipeWire thread loop first
+/// and then releases the `Arc`, preventing leaks on thread-spawn failure or
+/// early exit.
+struct PlayHandle {
+    raw: *mut GliffPwPlayback,
+    shared_ptr: *const SharedPlayback,
+}
 
 // SAFETY: All calls on `GliffPwPlayback` are synchronized via
-// `pw_thread_loop_lock`, and `PlayHandle` is moved once to the decode thread.
+// `pw_thread_loop_lock`, and `shared_ptr` points to a `Sync` `SharedPlayback`
+// owned by this handle until `Drop`.
 unsafe impl Send for PlayHandle {}
+
+impl Drop for PlayHandle {
+    fn drop(&mut self) {
+        // SAFETY: `gliff_pw_playback_stop` destroys the stream and joins its
+        // PipeWire thread loop before we balance `Arc::into_raw`.
+        unsafe {
+            gliff_pw_playback_stop(self.raw);
+            drop(Arc::from_raw(self.shared_ptr));
+        }
+    }
+}
 
 unsafe extern "C" fn playback_trampoline(
     userdata: *mut c_void,
@@ -370,13 +425,13 @@ unsafe extern "C" fn playback_trampoline(
     }
     let _ = catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: `userdata` is an `Arc<SharedPlayback>` raw pointer kept alive
-        // until `gliff_pw_playback_stop` joins the PipeWire thread loop.
+        // by `PlayHandle` until `gliff_pw_playback_stop` joins the thread loop.
         let shared = unsafe { &*(userdata as *const SharedPlayback) };
         // SAFETY: `pw.c` grants writable access to `n_frames * CHANNELS` aligned floats.
         let out = unsafe { std::slice::from_raw_parts_mut(samples, n_frames * CHANNELS as usize) };
-        let outcome = match shared.jitter.lock() {
-            Ok(mut jb) => jb.pull(out),
-            Err(poisoned) => poisoned.into_inner().pull(out),
+        let outcome = match shared.state.lock() {
+            Ok(mut st) => st.jitter.pull(out),
+            Err(poisoned) => poisoned.into_inner().jitter.pull(out),
         };
         if !outcome.keep_active {
             shared.want_pause.store(true, Ordering::Release);
@@ -400,7 +455,10 @@ impl Playback {
     pub fn start(media_name: &str) -> Result<Self> {
         let mut decoder = OpusDecoder::new()?;
         let shared = Arc::new(SharedPlayback {
-            jitter: Mutex::new(JitterBuffer::new()),
+            state: Mutex::new(LockedPlayback {
+                jitter: JitterBuffer::new(),
+                generation: 0,
+            }),
             generation: AtomicU64::new(0),
             want_pause: AtomicBool::new(false),
             want_rate: AtomicU32::new(0),
@@ -409,8 +467,8 @@ impl Playback {
             .unwrap_or_else(|_| CString::new("Gliff").unwrap());
 
         let shared_ptr = Arc::into_raw(shared.clone());
-        // SAFETY: `shared_ptr` remains valid until `gliff_pw_playback_stop`
-        // joins the PipeWire thread loop inside the decode thread below.
+        // SAFETY: `shared_ptr` remains valid until `PlayHandle::drop` joins
+        // the PipeWire thread loop (or immediately below on startup failure).
         let raw = unsafe {
             gliff_pw_playback_start(
                 label.as_ptr(),
@@ -424,8 +482,9 @@ impl Playback {
             return Err(Error::PipeWireUnavailable);
         }
 
-        let handle = PlayHandle(raw);
-        let shared_ptr_addr = shared_ptr as usize;
+        // `PlayHandle` owns cleanup for both `raw` and `shared_ptr`, so even
+        // if spawning the decode thread fails below, neither resource leaks.
+        let handle = PlayHandle { raw, shared_ptr };
         let worker_shared = shared.clone();
         let (tx, rx) = mpsc::sync_channel::<PlayCmd>(24);
         let thread = std::thread::Builder::new()
@@ -456,10 +515,10 @@ impl Playback {
                         let _ = decoder.reset();
                         shared.want_rate.store(0, Ordering::Release);
                         if active {
-                            // SAFETY: `handle.0` is live for this thread's lifetime.
+                            // SAFETY: `handle.raw` is live until `handle` drops.
                             unsafe {
-                                gliff_pw_playback_set_rate(handle.0, 1.0);
-                                gliff_pw_playback_set_active(handle.0, 0);
+                                gliff_pw_playback_set_rate(handle.raw, 1.0);
+                                gliff_pw_playback_set_active(handle.raw, 0);
                             }
                             active = false;
                         }
@@ -472,38 +531,64 @@ impl Playback {
                                     continue;
                                 }
                                 let missing = {
-                                    let jb =
-                                        shared.jitter.lock().unwrap_or_else(|e| e.into_inner());
-                                    jb.missing_before(seq)
+                                    let st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                                    if st.generation != gen {
+                                        None
+                                    } else {
+                                        st.jitter.missing_before(seq)
+                                    }
                                 };
                                 let Some(missing) = missing else {
                                     continue;
                                 };
                                 // Conceal up to MAX_PLC_FRAMES missing packets.
+                                let mut stale = false;
                                 for _ in 0..missing {
                                     if let Ok(n) = decoder.decode_plc(&mut pcm) {
-                                        let mut jb =
-                                            shared.jitter.lock().unwrap_or_else(|e| e.into_inner());
-                                        jb.push_plc(&pcm[..n * CHANNELS as usize]);
+                                        let mut st =
+                                            shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                                        if !st
+                                            .push_plc_if_current(gen, &pcm[..n * CHANNELS as usize])
+                                        {
+                                            stale = true;
+                                            break;
+                                        }
                                     }
+                                }
+                                if stale {
+                                    continue;
                                 }
                                 match decoder.decode(&data, &mut pcm) {
                                     Ok(n) => {
-                                        if shared.generation.load(Ordering::Acquire) != seen_gen {
-                                            continue;
-                                        }
                                         let activate = {
-                                            let mut jb = shared
-                                                .jitter
+                                            let mut st = shared
+                                                .state
                                                 .lock()
                                                 .unwrap_or_else(|e| e.into_inner());
-                                            jb.push_pcm(seq, &pcm[..n * CHANNELS as usize])
+                                            st.push_pcm_if_current(
+                                                gen,
+                                                seq,
+                                                &pcm[..n * CHANNELS as usize],
+                                            )
+                                        };
+                                        let Some(activate) = activate else {
+                                            continue;
                                         };
                                         if activate || !active {
                                             shared.want_pause.store(false, Ordering::Release);
-                                            // SAFETY: `handle.0` is live for this thread's lifetime.
-                                            unsafe { gliff_pw_playback_set_active(handle.0, 1) };
-                                            active = true;
+                                            // SAFETY: `handle.raw` is live until `handle` drops.
+                                            unsafe { gliff_pw_playback_set_active(handle.raw, 1) };
+                                            // If `clear()` raced with activation, immediately pause
+                                            // again so stale work never leaves PipeWire running.
+                                            if shared.generation.load(Ordering::Acquire) != gen {
+                                                // SAFETY: `handle.raw` is live until `handle` drops.
+                                                unsafe {
+                                                    gliff_pw_playback_set_active(handle.raw, 0);
+                                                }
+                                                active = false;
+                                            } else {
+                                                active = true;
+                                            }
                                         }
                                     }
                                     Err(e) => {
@@ -515,9 +600,8 @@ impl Playback {
                                 if gen != seen_gen {
                                     continue;
                                 }
-                                let mut jb =
-                                    shared.jitter.lock().unwrap_or_else(|e| e.into_inner());
-                                jb.push_silence(seq);
+                                let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                                st.push_silence_if_current(gen, seq);
                             }
                             PlayCmd::Stop => break,
                         }
@@ -526,30 +610,25 @@ impl Playback {
                     // Apply RT-requested pause or clock-drift rate adjustment off the RT thread.
                     if shared.want_pause.swap(false, Ordering::AcqRel) && active {
                         let is_idle = shared
-                            .jitter
+                            .state
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
+                            .jitter
                             .is_idle();
                         if is_idle {
-                            // SAFETY: `handle.0` is live for this thread's lifetime.
-                            unsafe { gliff_pw_playback_set_active(handle.0, 0) };
+                            // SAFETY: `handle.raw` is live until `handle` drops.
+                            unsafe { gliff_pw_playback_set_active(handle.raw, 0) };
                             active = false;
                         }
                     }
                     let rate_bits = shared.want_rate.swap(0, Ordering::AcqRel);
                     if rate_bits != 0 {
                         let rate = f32::from_bits(rate_bits);
-                        // SAFETY: `handle.0` is live for this thread's lifetime.
-                        unsafe { gliff_pw_playback_set_rate(handle.0, rate) };
+                        // SAFETY: `handle.raw` is live until `handle` drops.
+                        unsafe { gliff_pw_playback_set_rate(handle.raw, rate) };
                     }
                 }
-
-                // SAFETY: `gliff_pw_playback_stop` destroys the stream and joins
-                // its PipeWire thread loop before we balance `Arc::into_raw`.
-                unsafe {
-                    gliff_pw_playback_stop(handle.0);
-                    drop(Arc::from_raw(shared_ptr_addr as *const SharedPlayback));
-                }
+                drop(handle);
             })
             .map_err(|_| Error::PipeWireUnavailable)?;
 
@@ -574,12 +653,9 @@ impl Playback {
     /// Pause playback and discard buffered samples immediately (lossless even
     /// when the decode channel is full).
     pub fn clear(&self) {
-        self.shared.generation.fetch_add(1, Ordering::AcqRel);
-        self.shared
-            .jitter
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        let next = st.clear();
+        self.shared.generation.store(next, Ordering::Release);
         self.shared.want_pause.store(true, Ordering::Release);
     }
 }
@@ -590,6 +666,31 @@ impl Drop for Playback {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod playback_state_tests {
+    use super::*;
+
+    #[test]
+    fn clear_rejects_stale_generation_under_lock() {
+        let mut st = LockedPlayback {
+            jitter: JitterBuffer::new(),
+            generation: 0,
+        };
+        let pcm = vec![0.5f32; FRAME_FLOATS];
+        assert_eq!(st.push_pcm_if_current(0, 1, &pcm), Some(true));
+        let next = st.clear();
+        assert_eq!(next, 1);
+        assert!(st.jitter.is_idle());
+        // A stale packet decoded before `clear()` cannot re-enter the buffer.
+        assert_eq!(st.push_pcm_if_current(0, 2, &pcm), None);
+        assert!(!st.push_plc_if_current(0, &pcm));
+        assert!(!st.push_silence_if_current(0, 3));
+        assert!(st.jitter.is_idle());
+        // Fresh packets for the new generation proceed normally.
+        assert_eq!(st.push_pcm_if_current(next, 4, &pcm), Some(true));
     }
 }
 
