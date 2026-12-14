@@ -25,6 +25,9 @@ pub const MAX_PLC_FRAMES: u32 = 3;
 const IDLE_PAUSE_FRAMES: usize = 24_000;
 /// Relax adaptive target back down by one frame after 10 s of clean playback.
 const RELAX_CLEAN_FRAMES: usize = 480_000;
+/// Shrink remembered large PipeWire pull block size once smaller blocks remain
+/// stable for 2 s (96 000 frames at 48 kHz).
+const PULL_SHRINK_WINDOW_FRAMES: usize = 96_000;
 /// Smoothed fill error threshold (±5 ms) before nudging `SPA_PROP_rate`.
 const DRIFT_DEADBAND_FRAMES: f32 = 240.0;
 /// Hysteresis return threshold (±2 ms) to return rate to 1.0 without flapping.
@@ -54,7 +57,10 @@ pub struct JitterBuffer {
     state: State,
     /// Largest playback pull block seen from PipeWire (at least one Opus frame),
     /// so forced large graph quanta (e.g. 4096 samples) never starve or trim.
+    /// Shrinks back once smaller requests remain stable for `PULL_SHRINK_WINDOW_FRAMES`.
     pull_frames: usize,
+    shrink_max_pull: usize,
+    shrink_frames: usize,
     target_frames: usize,
     clean_frames: usize,
     fade_in_pos: usize,
@@ -76,6 +82,8 @@ impl JitterBuffer {
             samples: VecDeque::with_capacity(MAX_FRAMES * CHANNELS as usize),
             state: State::Idle,
             pull_frames: FRAME_SAMPLES as usize,
+            shrink_max_pull: 0,
+            shrink_frames: 0,
             target_frames: MIN_TARGET_FRAMES,
             clean_frames: 0,
             fade_in_pos: 0,
@@ -176,12 +184,52 @@ impl JitterBuffer {
     pub fn clear(&mut self) {
         self.samples.clear();
         self.state = State::Idle;
-        self.target_frames = self.min_target_frames();
+        self.pull_frames = FRAME_SAMPLES as usize;
+        self.shrink_max_pull = 0;
+        self.shrink_frames = 0;
+        self.target_frames = MIN_TARGET_FRAMES;
         self.clean_frames = 0;
         self.fade_in_pos = 0;
         self.idle_frames = 0;
-        self.fill_ewma = self.target_frames as f32;
+        self.fill_ewma = MIN_TARGET_FRAMES as f32;
         self.last_seq = None;
+    }
+
+    fn observe_pull_size(&mut self, n_frames: usize) {
+        if n_frames == 0 {
+            return;
+        }
+        let observed = n_frames.clamp(FRAME_SAMPLES as usize, MAX_PULL_FRAMES);
+        if observed >= self.pull_frames {
+            if observed > self.pull_frames {
+                self.pull_frames = observed;
+                let floor = self.min_target_frames();
+                if self.target_frames < floor {
+                    self.target_frames = floor;
+                    self.fill_ewma = floor as f32;
+                }
+            }
+            self.shrink_max_pull = 0;
+            self.shrink_frames = 0;
+            return;
+        }
+        self.shrink_max_pull = self.shrink_max_pull.max(observed);
+        self.shrink_frames = self.shrink_frames.saturating_add(n_frames);
+        if self.shrink_frames >= PULL_SHRINK_WINDOW_FRAMES {
+            let old_min = self.min_target_frames();
+            self.pull_frames = self.shrink_max_pull;
+            self.shrink_max_pull = 0;
+            self.shrink_frames = 0;
+            let new_min = self.min_target_frames();
+            let drop = old_min.saturating_sub(new_min);
+            self.target_frames = self.target_frames.saturating_sub(drop).max(new_min);
+            if self.buffered_frames() > self.max_frames() {
+                self.trim_to_target();
+            }
+            self.fill_ewma = self
+                .fill_ewma
+                .min(self.buffered_frames().max(self.target_frames) as f32);
+        }
     }
 
     /// Pull `n_frames` stereo frames into `out` (`out.len() == n_frames * CHANNELS`).
@@ -190,15 +238,7 @@ impl JitterBuffer {
         let n_frames = out.len() / ch;
         out.fill(0.0);
 
-        let observed = n_frames.min(MAX_PULL_FRAMES);
-        if observed > self.pull_frames {
-            self.pull_frames = observed;
-            let floor = self.min_target_frames();
-            if self.target_frames < floor {
-                self.target_frames = floor;
-                self.fill_ewma = floor as f32;
-            }
-        }
+        self.observe_pull_size(n_frames);
 
         match self.state {
             State::Idle => {
@@ -332,9 +372,9 @@ impl JitterBuffer {
         let xfade = FADE_FRAMES.min(drop_frames).min(self.target_frames);
         let skip = (drop_frames - xfade) * ch;
         self.samples.drain(..skip);
-        let mut tail = Vec::with_capacity(xfade * ch);
-        for _ in 0..(xfade * ch) {
-            tail.push(self.samples.pop_front().unwrap_or(0.0));
+        let mut tail = [0.0f32; FADE_FRAMES * CHANNELS as usize];
+        for slot in tail.iter_mut().take(xfade * ch) {
+            *slot = self.samples.pop_front().unwrap_or(0.0);
         }
         for f in 0..xfade {
             let t = f as f32 / xfade as f32;
@@ -505,5 +545,33 @@ mod tests {
         jb.pull(&mut big);
         // After the 5 ms fade-in, the rest of the 4096-sample block is full signal (no silence gap).
         assert!((big[big.len() - 1] - 0.5).abs() < 1e-6);
+
+        // Once PipeWire switches back to 480-sample pulls and stays stable for
+        // PULL_SHRINK_WINDOW_FRAMES, the remembered block size and target return to 20 ms.
+        let mut small = frame(0.0);
+        let pulls = (PULL_SHRINK_WINDOW_FRAMES / FRAME_SAMPLES as usize) as u32;
+        for seq in 12..(12 + pulls) {
+            jb.push_pcm(seq, &frame(0.5));
+            jb.pull(&mut small);
+            if seq == 12 + pulls / 2 {
+                assert!(jb.target_frames() >= 4096);
+            }
+        }
+        assert_eq!(jb.target_frames(), MIN_TARGET_FRAMES);
+        assert_eq!(jb.max_frames(), MAX_FRAMES);
+        assert!((small[small.len() - 1] - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn clear_resets_remembered_large_pull_size() {
+        let mut jb = JitterBuffer::new();
+        let mut big = vec![0.0f32; 4096 * CHANNELS as usize];
+        jb.push_pcm(1, &frame(0.5));
+        jb.pull(&mut big);
+        assert!(jb.target_frames() > MIN_TARGET_FRAMES);
+
+        jb.clear();
+        assert_eq!(jb.target_frames(), MIN_TARGET_FRAMES);
+        assert_eq!(jb.max_frames(), MAX_FRAMES);
     }
 }
